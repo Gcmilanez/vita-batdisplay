@@ -22,20 +22,19 @@
  */
 #include "log.h"
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include <psp2/kernel/modulemgr.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/power.h>
 #include <taihen.h>
 
-/*
-offset 0x1844f0:
-int status_draw_battery_patched(int a1, uint8_t a2);
-*/
+#define TIME_BUF_CAP 128
 
-static SceUID g_hooks[2];
-
-uint32_t text_addr, text_size, data_addr, data_size;
+static SceUID g_hooks[2] = { -1, -1 };
 
 // Functions
 
@@ -48,42 +47,8 @@ uint32_t text_addr, text_size, data_addr, data_size;
  * @param pos     Start of part of text to set size
  * @param len     Length of part of text to set size from pos
  */
-static int (*scePafWidgetSetFontSize)(void *widget, float size, int unk0, int pos, int len);
-
-static void get_functions_retail_355()
-{
-    scePafWidgetSetFontSize = (void*) text_addr + 0x45c950;
-}
-
-static void get_functions_retail_360()
-{
-    scePafWidgetSetFontSize = (void*) text_addr + 0x45ce80;
-}
-
-static void get_functions_retail_365_368()
-{
-    scePafWidgetSetFontSize = (void*) text_addr + 0x45D2C8;
-}
-
-static void get_functions_testkit_360()
-{
-    scePafWidgetSetFontSize = (void*) text_addr + 0x453038;
-}
-
-static void get_functions_testkit_365()
-{
-    scePafWidgetSetFontSize = (void*) text_addr + 0x453478;
-}
-
-static void get_functions_devkit_360()
-{
-    scePafWidgetSetFontSize = (void*) text_addr + 0x44E5F8;
-}
-
-static void get_functions_devkit_365()
-{
-    scePafWidgetSetFontSize = (void*) text_addr + 0x44EA68;
-}
+typedef int (*ScePafWidgetSetFontSizeFn)(void *widget, float size, int unk0, int pos, int len);
+static ScePafWidgetSetFontSizeFn scePafWidgetSetFontSize = NULL;
 
 static int digit_len(int num)
 {
@@ -96,7 +61,8 @@ static int digit_len(int num)
     }
 }
 
-static int in_draw_time = 0;
+static volatile SceUID draw_tid = -1;
+static int bat_appended = 0;
 static int ampm_start = -1;
 static int bat_num_start = 0;
 static int bat_num_len = 0;
@@ -105,54 +71,90 @@ static int percent_start = 0;
 static tai_hook_ref_t ref_hook0;
 static int status_draw_time_patched(void *a1, int a2)
 {
-    in_draw_time = 1;
+    SceUID tid = sceKernelGetThreadId();
+    bat_appended = 0;
+    ampm_start = -1;
+    draw_tid = tid;
+
     int out = TAI_CONTINUE(int, ref_hook0, a1, a2);
-    in_draw_time = 0;
-    if (a1) {
+
+    draw_tid = -1;
+
+    if (a1 != NULL && bat_appended && scePafWidgetSetFontSize != NULL) {
         // Restore AM/PM size
-        if (ampm_start != -1) {
-            scePafWidgetSetFontSize(a1, 16.0, 1, ampm_start, 2);
+        if (ampm_start >= 0) {
+            scePafWidgetSetFontSize(a1, 16.0f, 1, ampm_start, 2);
         }
-        scePafWidgetSetFontSize(a1, 20.0, 1, bat_num_start, bat_num_len);
-        scePafWidgetSetFontSize(a1, 16.0, 1, percent_start, 1);
+        scePafWidgetSetFontSize(a1, 20.0f, 1, bat_num_start, bat_num_len);
+        scePafWidgetSetFontSize(a1, 16.0f, 1, percent_start, 1);
     }
     return out;
 }
 
 static tai_hook_ref_t ref_hook1;
-static uint16_t **some_strdup_patched(uint16_t **a1, uint16_t *a2, int a2_size)
+
+static __attribute__((noinline)) uint16_t **some_strdup_append_battery(uint16_t **a1, const uint16_t *a2, int a2_size)
 {
-    if (in_draw_time) {
-        static int oldpercent = 0;
-        int percent = scePowerGetBatteryLifePercent();
-        if (percent < 0 || percent > 100) {
-            percent = oldpercent;
-        }
+    SceUID tid = sceKernelGetThreadId();
+    if (tid < 0 || tid != draw_tid || a2 == NULL || a2_size < 0) {
+        return TAI_CONTINUE(uint16_t**, ref_hook1, a1, a2, a2_size);
+    }
+
+    static int oldpercent = -1;
+    int percent = scePowerGetBatteryLifePercent();
+    if (percent < 0 || percent > 100) {
+        percent = oldpercent;
+    } else {
         oldpercent = percent;
-        char buff[10];
-        int len = sceClibSnprintf(buff, 10, "  %d%%", percent);
-        for (int i = 0; i < len; ++i) {
-            a2[a2_size + i] = buff[i];
-        }
-        a2[a2_size + len] = 0;
+    }
 
-        if (a2[a2_size - 1] == 'M') {
-            ampm_start = a2_size - 2;
-        } else {
-            ampm_start = -1;
-        }
-        bat_num_start = a2_size + 2;
-        bat_num_len = digit_len(percent);
-        percent_start = bat_num_start + bat_num_len;
+    if (percent < 0) {
+        return TAI_CONTINUE(uint16_t**, ref_hook1, a1, a2, a2_size);
+    }
 
-        return TAI_CONTINUE(uint16_t**, ref_hook1, a1, a2, a2_size + len);
+    char buff[10];
+    int len = sceClibSnprintf(buff, sizeof(buff), "  %d%%", percent);
+    if (len <= 0 || len >= (int)sizeof(buff) || a2_size > (TIME_BUF_CAP - len - 1)) {
+        return TAI_CONTINUE(uint16_t**, ref_hook1, a1, a2, a2_size);
+    }
+
+    uint16_t tmp[TIME_BUF_CAP];
+    if (a2_size > 0) {
+        sceClibMemcpy(tmp, a2, (SceSize)a2_size * sizeof(uint16_t));
+    }
+    for (int i = 0; i < len; ++i) {
+        tmp[a2_size + i] = (uint16_t)(unsigned char)buff[i];
+    }
+    tmp[a2_size + len] = 0;
+
+    if (a2_size >= 2 && a2[a2_size - 1] == 'M' &&
+        (a2[a2_size - 2] == 'A' || a2[a2_size - 2] == 'P')) {
+        ampm_start = a2_size - 2;
+    } else {
+        ampm_start = -1;
+    }
+    bat_num_start = a2_size + 2;
+    bat_num_len = digit_len(percent);
+    percent_start = bat_num_start + bat_num_len;
+    bat_appended = 1;
+
+    return TAI_CONTINUE(uint16_t**, ref_hook1, a1, tmp, a2_size + len);
+}
+
+static uint16_t **some_strdup_patched(uint16_t **a1, const uint16_t *a2, int a2_size)
+{
+    if (__builtin_expect(draw_tid >= 0, 0)) {
+        return some_strdup_append_battery(a1, a2, a2_size);
     }
     return TAI_CONTINUE(uint16_t**, ref_hook1, a1, a2, a2_size);
 }
 
-void _start() __attribute__ ((weak, alias ("module_start")));
+int _start(SceSize argc, const void *args) __attribute__ ((weak, alias ("module_start")));
 int module_start(SceSize argc, const void *args)
 {
+    (void)argc;
+    (void)args;
+
     LOG("Starting module");
 
     tai_module_info_t info;
@@ -160,6 +162,7 @@ int module_start(SceSize argc, const void *args)
     int ret = taiGetModuleInfo("SceShell", &info);
     if (ret < 0) {
         LOG("taiGetModuleInfo error %X", ret);
+        LOG_CLOSE();
         return SCE_KERNEL_START_FAILED;
     }
 
@@ -169,26 +172,24 @@ int module_start(SceSize argc, const void *args)
     ret = sceKernelGetModuleInfo(info.modid, &mod_info);
     if (ret < 0) {
         LOG("sceKernelGetModuleInfo error %X", ret);
+        LOG_CLOSE();
         return SCE_KERNEL_START_FAILED;
     }
-    text_addr = (uint32_t) mod_info.segments[0].vaddr;
-    text_size = (uint32_t) mod_info.segments[0].memsz;
-    data_addr = (uint32_t) mod_info.segments[1].vaddr;
-    data_size = (uint32_t) mod_info.segments[1].memsz;
-
+    uintptr_t text_addr = (uintptr_t)mod_info.segments[0].vaddr;
     uint32_t offsets[2];
+    uint32_t font_offset;
 
     switch (info.module_nid) {
     case 0x8978D25D: // retail 3.55 SceShell
         offsets[0] = 0x183EF0;
         offsets[1] = 0x40DBD8;
-        get_functions_retail_355();
+        font_offset = 0x45C950;
         break;
 
     case 0x0552F692: // retail 3.60 SceShell
-        offsets[0] = 0x183ea4;
-        offsets[1] = 0x40e0b4;
-        get_functions_retail_360();
+        offsets[0] = 0x183EA4;
+        offsets[1] = 0x40E0B4;
+        font_offset = 0x45CE80;
         break;
 
     case 0x5549BF1F: // retail 3.65 SceShell
@@ -196,37 +197,40 @@ int module_start(SceSize argc, const void *args)
     case 0x12DAC0F3: // retail 3.68 SceShell
         offsets[0] = 0x183F6C;
         offsets[1] = 0x40E4FC;
-        get_functions_retail_365_368();
+        font_offset = 0x45D2C8;
         break;
 
     case 0xEAB89D5C: // PTEL 3.60 SceShell
         offsets[0] = 0x17C2D8;
         offsets[1] = 0x404828;
-        get_functions_testkit_360();
+        font_offset = 0x453038;
         break;
 
     case 0x587F9CED: // PTEL 3.65 SceShell
         offsets[0] = 0x17C3A0;
         offsets[1] = 0x404C68;
-        get_functions_testkit_365();
+        font_offset = 0x453478;
         break;
 
     case 0x6CB01295: // PDEL 3.60 SceShell
         offsets[0] = 0x17B8DC;
         offsets[1] = 0x400028;
-        get_functions_devkit_360();
+        font_offset = 0x44E5F8;
         break;
 
     case 0xE6A02F2B: // PDEL 3.65 SceShell
         offsets[0] = 0x17B9A4;
         offsets[1] = 0x400498;
-        get_functions_devkit_365();
+        font_offset = 0x44EA68;
         break;
 
     default:
         LOG("SceShell %X NID not recognized", info.module_nid);
+        LOG_CLOSE();
         return SCE_KERNEL_START_FAILED;
     }
+
+    scePafWidgetSetFontSize = (ScePafWidgetSetFontSizeFn)(text_addr + font_offset);
 
     g_hooks[0] = taiHookFunctionOffset(&ref_hook0,
                                        info.modid,
@@ -234,22 +238,46 @@ int module_start(SceSize argc, const void *args)
                                        offsets[0], // offset
                                        1,          // thumb
                                        status_draw_time_patched);
+    if (g_hooks[0] < 0) {
+        LOG("taiHookFunctionOffset[0] error %X", g_hooks[0]);
+        LOG_CLOSE();
+        return SCE_KERNEL_START_FAILED;
+    }
+
     g_hooks[1] = taiHookFunctionOffset(&ref_hook1,
                                        info.modid,
                                        0,          // segidx
                                        offsets[1], // offset
                                        1,          // thumb
                                        some_strdup_patched);
+    if (g_hooks[1] < 0) {
+        LOG("taiHookFunctionOffset[1] error %X", g_hooks[1]);
+        taiHookRelease(g_hooks[0], ref_hook0);
+        g_hooks[0] = -1;
+        LOG_CLOSE();
+        return SCE_KERNEL_START_FAILED;
+    }
 
     return SCE_KERNEL_START_SUCCESS;
 }
 
 int module_stop(SceSize argc, const void *args)
 {
+    (void)argc;
+    (void)args;
+
     LOG("Stopping module");
 
-    if (g_hooks[0] >= 0) taiHookRelease(g_hooks[0], ref_hook0);
-    if (g_hooks[1] >= 0) taiHookRelease(g_hooks[1], ref_hook1);
+    if (g_hooks[1] >= 0) {
+        taiHookRelease(g_hooks[1], ref_hook1);
+        g_hooks[1] = -1;
+    }
+    if (g_hooks[0] >= 0) {
+        taiHookRelease(g_hooks[0], ref_hook0);
+        g_hooks[0] = -1;
+    }
+
+    LOG_CLOSE();
 
     return SCE_KERNEL_STOP_SUCCESS;
 }

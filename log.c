@@ -22,19 +22,40 @@
  */
 #include "log.h"
 
+#include <stdarg.h>
 #include <psp2/io/fcntl.h>
 
-void _log(char *str, ...)
+static SceUID g_logfd = -1;
+
+void _log(const char *str, ...)
 {
-    static SceUID logfd = -1;
-    if (logfd == -1) {
-        logfd = sceIoOpen("ux0:shellbat.log", SCE_O_APPEND | SCE_O_CREAT | SCE_O_WRONLY, 0666);
+    if (g_logfd < 0) {
+        g_logfd = sceIoOpen("ux0:shellbat.log", SCE_O_APPEND | SCE_O_CREAT | SCE_O_WRONLY, 0666);
+        if (g_logfd < 0) {
+            return;
+        }
     }
     char buff[256];
     va_list arglist;
     va_start(arglist, str);
-    int len = sceClibVsnprintf(buff, 256, str, arglist);
+    int len = sceClibVsnprintf(buff, sizeof(buff), str, arglist);
     va_end(arglist);
-    sceIoWrite(logfd, buff, len);
-    sceIoWrite(logfd, "\n", 1);
+    if (len <= 0) {
+        return;
+    }
+    if (len >= (int)sizeof(buff)) {
+        len = (int)sizeof(buff) - 1;
+    }
+    if (sceIoWrite(g_logfd, buff, (SceSize)len) < 0 || sceIoWrite(g_logfd, "\n", 1) < 0) {
+        sceIoClose(g_logfd);
+        g_logfd = -1;
+    }
+}
+
+void _log_close(void)
+{
+    if (g_logfd >= 0) {
+        sceIoClose(g_logfd);
+        g_logfd = -1;
+    }
 }

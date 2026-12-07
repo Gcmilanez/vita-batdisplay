@@ -26,12 +26,14 @@
 
 #include <psp2/kernel/clib.h>
 
-#if 0
+#ifdef ENABLE_LOGGING
 #define LOG(x, ...) _log(x, ##__VA_ARGS__)
+#define LOG_CLOSE() _log_close()
+void _log(const char *str, ...);
+void _log_close(void);
 #else
-#define LOG(x, ...)
+#define LOG(x, ...) do { } while (0)
+#define LOG_CLOSE() do { } while (0)
 #endif
-
-void _log(char *str, ...);
 
 #endif // _LOG_H_

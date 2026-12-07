@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 2.8)
+cmake_minimum_required(VERSION 3.16)
 
 if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
   if(DEFINED ENV{VITASDK})
@@ -8,37 +8,46 @@ if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
   endif()
 endif()
 
-project(ShellBat)
+project(ShellBat C)
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -O3 -std=gnu99")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++11 -fno-rtti -fno-exceptions")
+option(ENABLE_LOGGING "Enable debug logging to ux0:shellbat.log" OFF)
 
-include_directories(
-)
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -Wextra -Werror -O2 -fno-builtin -std=gnu99")
+
+set(TAIHEN_DIR "" CACHE PATH "Optional path to a local taiHEN include/lib directory")
+if(TAIHEN_DIR AND EXISTS "${TAIHEN_DIR}/include/taihen.h")
+  include_directories("${TAIHEN_DIR}/include")
+endif()
 
 link_directories(
   ${CMAKE_CURRENT_BINARY_DIR}
 )
-
-if (NOT ${RELEASE})
-  add_definitions(-DENABLE_LOGGING)
+if(TAIHEN_DIR AND EXISTS "${TAIHEN_DIR}/lib/libtaihen_stub.a")
+  link_directories("${TAIHEN_DIR}/lib")
 endif()
 
-add_executable(shellbat
+set(SHELLBAT_SOURCES
   main.c
-  log.c
 )
 
-target_link_libraries(shellbat
+set(SHELLBAT_LIBS
   taihen_stub
   SceLibKernel_stub
-  SceIofilemgr_stub
-  k
   gcc
   ScePower_stub
   SceKernelModulemgr_stub
 )
+
+if(ENABLE_LOGGING)
+  add_definitions(-DENABLE_LOGGING)
+  list(APPEND SHELLBAT_SOURCES log.c)
+  list(APPEND SHELLBAT_LIBS SceIofilemgr_stub)
+endif()
+
+add_executable(shellbat ${SHELLBAT_SOURCES})
+
+target_link_libraries(shellbat ${SHELLBAT_LIBS})
 
 set_target_properties(shellbat
   PROPERTIES LINK_FLAGS "-nostdlib"
